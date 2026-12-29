@@ -1,90 +1,151 @@
 import { NextResponse } from "next/server";
 import nodemailer from "nodemailer";
+import { profile } from "@/lib/portfolio";
+
+export const runtime = "nodejs";
+const MAX_BYTES = 24_000;
+// A per-process cap bounds mail volume without trusting spoofable forwarding headers.
+// For multiple replicas, apply an additional shared rate limit at the reverse proxy.
+let windowStart = Date.now();
+let acceptedMessages = 0;
+const escapeHtml = (value: string) =>
+  value.replace(
+    /[&<>"']/g,
+    (char) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        char
+      ]!,
+  );
 
 export async function POST(req: Request) {
   try {
-    const { name, email, subject, message } = await req.json();
-
-    if (!name || !email || !subject || !message) {
+    if (!req.headers.get("content-type")?.includes("application/json"))
       return NextResponse.json(
-        { error: "Missing required fields" },
-        { status: 400 }
+        { error: "Please submit the contact form as JSON." },
+        { status: 415 },
+      );
+    if (Number(req.headers.get("content-length")) > MAX_BYTES)
+      return NextResponse.json(
+        { error: "Your message is too long." },
+        { status: 413 },
+      );
+    const reader = req.body?.getReader();
+    if (!reader)
+      return NextResponse.json(
+        { error: "Please fill in all fields." },
+        { status: 400 },
+      );
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_BYTES) {
+        await reader.cancel();
+        return NextResponse.json(
+          { error: "Your message is too long." },
+          { status: 413 },
+        );
+      }
+      chunks.push(value);
+    }
+    let data: unknown;
+    try {
+      data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      return NextResponse.json(
+        { error: "Invalid form submission." },
+        { status: 400 },
       );
     }
-
+    if (!data || typeof data !== "object" || Array.isArray(data))
+      return NextResponse.json(
+        { error: "Invalid form submission." },
+        { status: 400 },
+      );
+    const fields = data as Record<string, unknown>;
+    if (fields.website)
+      return NextResponse.json({ message: "Message received." });
+    const limits: Record<string, number> = {
+      name: 100,
+      email: 254,
+      subject: 160,
+      message: 5000,
+    };
+    for (const [key, max] of Object.entries(limits)) {
+      if (
+        typeof fields[key] !== "string" ||
+        !fields[key].trim() ||
+        fields[key].length > max
+      )
+        return NextResponse.json(
+          { error: `Please enter a valid ${key} (up to ${max} characters).` },
+          { status: 400 },
+        );
+    }
+    const name = (fields.name as string).trim();
+    const email = (fields.email as string).trim();
+    const subject = (fields.subject as string).trim();
+    const message = (fields.message as string).trim();
+    if (
+      !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email) ||
+      /[\r\n]/.test(name + subject)
+    )
+      return NextResponse.json(
+        { error: "Please check your email address, name, and subject." },
+        { status: 400 },
+      );
     const emailUser = process.env.EMAIL_USER || process.env.GMAIL_USER;
     const emailPass = process.env.EMAIL_PASS || process.env.GMAIL_PASS;
-    const emailTo = process.env.EMAIL_TO || emailUser || "sharmashubham99745@gmail.com";
-
-    if (!emailUser || !emailPass) {
-      console.warn("EMAIL_USER or EMAIL_PASS not configured in environment variables.");
+    if (!emailUser || !emailPass)
       return NextResponse.json(
         {
-          error: "Email service is not configured. Please set EMAIL_USER and EMAIL_PASS in your environment (.env or docker-compose.yml).",
+          error:
+            "The contact form is temporarily unavailable. Please use the email link to reach me directly.",
         },
-        { status: 500 }
+        { status: 503 },
       );
+    if (Date.now() - windowStart >= 60_000) {
+      windowStart = Date.now();
+      acceptedMessages = 0;
     }
-
+    if (acceptedMessages >= 5)
+      return NextResponse.json(
+        {
+          error:
+            "The contact form is busy. Please try again in a minute or email me directly.",
+        },
+        { status: 429, headers: { "Retry-After": "60" } },
+      );
+    acceptedMessages++;
     const transporter = nodemailer.createTransport({
       service: "gmail",
-      auth: {
-        user: emailUser.trim(),
-        pass: emailPass.replace(/\s+/g, ""),
-      },
+      auth: { user: emailUser.trim(), pass: emailPass.replace(/\s+/g, "") },
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
     });
-
-    const mailOptions = {
-      from: `"${name}" <${emailUser}>`,
-      replyTo: email,
-      to: emailTo,
-      subject: `Portfolio Contact: ${subject}`,
-      text: `Name: ${name}\nEmail: ${email}\nSubject: ${subject}\n\nMessage:\n${message}`,
-      html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: #0b0f19; color: #f1f5f9; padding: 24px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.1);">
-          <div style="border-bottom: 1px solid rgba(255, 255, 255, 0.1); padding-bottom: 16px; margin-bottom: 20px;">
-            <h2 style="color: #00f0ff; margin: 0; font-size: 20px;">📬 New Message from Portfolio</h2>
-            <p style="color: #94a3b8; margin: 4px 0 0 0; font-size: 14px;">Someone submitted the contact form on your portfolio.</p>
-          </div>
-          
-          <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px;">
-            <tr>
-              <td style="padding: 8px 0; color: #94a3b8; font-size: 14px; width: 90px; vertical-align: top;"><strong>Sender:</strong></td>
-              <td style="padding: 8px 0; color: #ffffff; font-size: 14px;">${name}</td>
-            </tr>
-            <tr>
-              <td style="padding: 8px 0; color: #94a3b8; font-size: 14px; vertical-align: top;"><strong>Email:</strong></td>
-              <td style="padding: 8px 0; color: #38bdf8; font-size: 14px;"><a href="mailto:${email}" style="color: #00f0ff; text-decoration: none;">${email}</a></td>
-            </tr>
-            <tr>
-              <td style="padding: 8px 0; color: #94a3b8; font-size: 14px; vertical-align: top;"><strong>Subject:</strong></td>
-              <td style="padding: 8px 0; color: #ffffff; font-size: 14px;">${subject}</td>
-            </tr>
-          </table>
-
-          <div style="background-color: #010314; padding: 18px; border-radius: 8px; border: 1px solid rgba(0, 240, 255, 0.2);">
-            <p style="margin: 0 0 8px 0; color: #94a3b8; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px;">Message Body:</p>
-            <div style="color: #e2e8f0; font-size: 14px; line-height: 1.6; white-space: pre-wrap;">${message}</div>
-          </div>
-          
-          <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid rgba(255, 255, 255, 0.08); text-align: center; color: #64748b; font-size: 12px;">
-            Sent directly from Shubham Sharma's Portfolio Contact Form
-          </div>
-        </div>
-      `,
-    };
-
-    await transporter.sendMail(mailOptions);
-
+    try {
+      await transporter.sendMail({
+        from: { name: "Portfolio contact", address: emailUser.trim() },
+        replyTo: { name, address: email },
+        to: process.env.EMAIL_TO || profile.email,
+        subject: `Portfolio Contact: ${subject}`,
+        text: `Name: ${name}\nEmail: ${email}\n\n${message}`,
+        html: `<h2>Portfolio message</h2><p><strong>From:</strong> ${escapeHtml(name)} (${escapeHtml(email)})</p><p><strong>Subject:</strong> ${escapeHtml(subject)}</p><div style="white-space:pre-wrap">${escapeHtml(message)}</div>`,
+      });
+    } finally {
+      transporter.close();
+    }
+    return NextResponse.json({ message: "Message sent successfully." });
+  } catch {
     return NextResponse.json(
-      { message: "Email sent successfully" },
-      { status: 200 }
-    );
-  } catch (error: any) {
-    console.error("Error sending email:", error);
-    return NextResponse.json(
-      { error: error?.message || "Failed to send email. Please try again later." },
-      { status: 500 }
+      {
+        error:
+          "Your message couldn’t be sent. Please try again or use the direct email link.",
+      },
+      { status: 500 },
     );
   }
 }
